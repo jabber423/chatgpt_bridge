@@ -1517,6 +1517,56 @@ async def on_ready():
     print("Ready.")
 
 
+
+# Auction House commands bypass the AI planner and run in a worker thread.
+auction_house_lock = asyncio.Lock()
+PRICE_CHECK_PATTERN = re.compile(
+    r"^(?:price\s*check(?:\s*:\s*|\s+)|pc\s*:\s*)(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+def auction_price_answer(item_name):
+    from auction_house import AuctionHouse, money
+    ah = AuctionHouse()
+    ah.check_local_folder()
+    rows = ah.price_check(item_name=item_name)
+    if not rows:
+        return f"No recorded Auction House prices found for {item_name!r}."
+    lines = ["**Auction House price check** — daily observations, not live quotes"]
+    for row in rows[:10]:
+        name = row["name"] or str(row["item_id"])
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(name))
+        realm = discord.utils.escape_mentions(discord.utils.escape_markdown(row["realm"]))
+        line = (
+            f"**{name}** [{row['item_key']}] — {realm}\n"
+            f"Low: {money(row['low'])} | High: {money(row['high'])} "
+            f"| Observed: {row['date']}"
+        )
+        lines.append(line)
+    if len(rows) > 10:
+        lines.append(f"Showing 10 of {len(rows)} results; try a more specific name.")
+    return "\n".join(lines)
+
+async def handle_price_check(message, command_text):
+    match = PRICE_CHECK_PATTERN.fullmatch(command_text)
+    if not match:
+        return False
+    item_name = " ".join(match.group(1).strip().split())
+    if len(item_name) >= 2 and item_name[0] == item_name[-1] and item_name[0] in "\"'":
+        item_name = item_name[1:-1].strip()
+    if not item_name or len(item_name) > 200:
+        answer = "Usage: @MuskazzeGPT Price Check: Bat Wing"
+    else:
+        try:
+            async with auction_house_lock:
+                answer = await asyncio.to_thread(auction_price_answer, item_name)
+        except Exception as exc:
+            console_log(f"AUCTION HOUSE ERROR: {exc!r}")
+            answer = "Auction House price lookup failed. Please try again later."
+    await send_long_message(message, discord.utils.escape_mentions(answer))
+    return True
+
+
 @discord_client.event
 async def on_message(message):
     global BOT_MODES, BOT_MODE
@@ -1541,6 +1591,16 @@ async def on_message(message):
             command_text,
         ).strip()
     command_text = re.sub(r"<@&\d+>", "", command_text).strip()
+
+    # Require a real bot mention, or an explicit DM, for price commands.
+    # Run before keyword, troll, QA, and planner routing.
+    if discord_client.user and (
+        discord_client.user.id in message.raw_mentions
+        or discord_client.user in message.mentions
+        or isinstance(message.channel, discord.DMChannel)
+    ):
+        if await handle_price_check(message, command_text):
+            return
 
     mode_command = re.fullmatch(
         r"enable\s+(.+?)\s+mode(?:\s+(.+))?",
