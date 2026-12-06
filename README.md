@@ -93,3 +93,48 @@ For questions asking who has not responded to a raid signup, the bot parses the 
 ## Logs
 
 The console reports incoming messages, the selected route, the planner result, retrieved channels, and whether a reply was sent. Interactions and errors are appended as JSON Lines to `MUSK_GPT_LOG_FILE`. Each retrieved embed is captured as a JSON Lines record in `MUSK_GPT_EMBED_LOG_FILE` for inspection.
+
+
+## Auction House upload security
+
+Discord uploads are disabled by default. Before enabling them, back up the local
+auction_house.db with the bot stopped, populate the item catalog, and configure
+a trusted channel and contributor role (Discord numeric IDs).
+
+Windows CMD example:
+
+```cmd
+python auction_house.py --refresh-catalog
+set MUSK_GPT_AH_UPLOAD_ENABLED=1
+set MUSK_GPT_AH_UPLOAD_CHANNEL_ID=YOUR_CHANNEL_ID
+set MUSK_GPT_AH_UPLOAD_ROLE_ID=YOUR_ROLE_ID
+python discord_gpt_bot_planner.py
+```
+
+Channel and role restrictions are optional but strongly recommended. Uploads
+are server-only, require a bot mention, and accept one Auctionator.lua
+attachment up to 8 MiB. Limits: one upload per user per five minutes,
+one accepted upload globally per 30 seconds, three pending uploads, 30-second
+worker timeout, 250,000 observations, 512 MiB SQLite main database page cap.
+Worker environment omits bot/API credentials; Lua is never executed. The worker
+is NOT an OS sandbox and runs as the same account as the bot. Use a dedicated
+low-privilege account or isolated VM for untrusted contributors.
+
+The default allowed remote realm is PvE Horde (override with
+AUCTIONATOR_ALLOWED_REALMS, comma separated). Remote records outside the
+last 30 days (plus two days of clock skew), allowed realm, or known item
+catalog are skipped. Bounds violations reject the transaction. Prices are
+unverified user observations, not authenticated market data.
+
+Successful and duplicate remote uploads are recorded in upload_audit; the
+console logs rejected attempts. To reverse a successful post-upgrade upload,
+stop the bot, back up the database, and run:
+
+```cmd
+python auction_house.py --rollback-upload SHA256_HASH
+```
+
+This preserves other tracked uploads and local observations, and prevents
+re-import of the rolled-back hash. Pre-upgrade imported aggregates cannot
+be attributed or reversed individually. Database backups remain essential.
+No database or raw uploaded file is committed to Git.
