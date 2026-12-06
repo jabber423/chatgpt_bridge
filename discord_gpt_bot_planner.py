@@ -3,6 +3,8 @@ import re
 import json
 import time
 import asyncio
+import sys
+import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1547,65 +1549,94 @@ def auction_price_answer(item_name):
         lines.append(f"Showing 10 of {len(rows)} results; try a more specific name.")
     return "\n".join(lines)
 
-async def handle_auction_upload(message, command_text):
-    """Import only explicitly addressed Auctionator uploads, never execute Lua."""
-    from auction_house import AuctionHouse, LIMIT
+# Uploads are server-only; optional channel and role IDs further restrict access.
+AH_UPLOAD_CHANNEL = os.getenv("MUSK_GPT_AH_UPLOAD_CHANNEL_ID", "").strip()
+AH_UPLOAD_ROLE = os.getenv("MUSK_GPT_AH_UPLOAD_ROLE_ID", "").strip()
+AH_UPLOAD_ENABLED = os.getenv("MUSK_GPT_AH_UPLOAD_ENABLED", "0") == "1"
+ah_upload_pending = 0
+ah_upload_last_global = None
+ah_upload_last_user = {}
 
-    files = [
-        attachment for attachment in message.attachments
-        if attachment.filename.casefold() == "auctionator.lua"
-    ]
-    requested = re.fullmatch(
-        r"(?:update\s*ah|ah\s*update|import\s*ah|ah\s*import)\s*:?",
-        command_text, re.IGNORECASE,
+def run_auction_upload_worker(data, contributor_id):
+    # Explicit environment allowlist: do not inherit Discord or OpenAI keys.
+    allowed = {"systemroot", "windir", "path", "temp", "tmp", "comspec",
+               "auctionator_allowed_realms"}
+    env = {k:v for k,v in os.environ.items() if k.casefold() in allowed}
+    env["PYTHONIOENCODING"] = "utf-8"
+    script = Path(__file__).resolve().with_name("auction_house.py")
+    result = subprocess.run(
+        [sys.executable, "-I", str(script), "--db",
+         str(Path("auction_house.db").resolve()), "--upload-worker", str(contributor_id)],
+        input=data, capture_output=True, timeout=30, env=env, check=False,
     )
+    if result.returncode:
+        raise ValueError("Worker rejected upload")
+    return json.loads(result.stdout)
+
+async def handle_auction_upload(message, command_text):
+    global ah_upload_pending, ah_upload_last_global
+    from auction_house import UPLOAD_LIMIT
+    files = [a for a in message.attachments if a.filename.casefold() == "auctionator.lua"]
+    requested = re.fullmatch(r"(?:update\s*ah|ah\s*update|import\s*ah|ah\s*import)\s*:?",
+                             command_text, re.IGNORECASE)
     if not files and not requested:
         return False
+    async def reply(text):
+        await message.reply(text, mention_author=False)
+        return True
+    if not AH_UPLOAD_ENABLED:
+        return await reply("Auctionator uploads are disabled by the administrator.")
+    if message.guild is None:
+        return await reply("Auctionator uploads must be submitted in a server channel.")
+    if AH_UPLOAD_CHANNEL and str(message.channel.id) != AH_UPLOAD_CHANNEL:
+        return await reply("Use the configured Auctionator upload channel.")
+    if AH_UPLOAD_ROLE and not any(str(r.id) == AH_UPLOAD_ROLE for r in getattr(message.author, "roles", ())):
+        return await reply("You do not have the required Auctionator contributor role.")
     if not files:
-        await message.reply(
-            "Attach your account-level Auctionator.lua after an AH scan and /reload.",
-            mention_author=False,
-        )
-        return True
-    if len(files) != 1:
-        await message.reply("Please upload one Auctionator.lua at a time.", mention_author=False)
-        return True
-
+        return await reply("Attach your account-level Auctionator.lua after an AH scan and /reload.")
+    if len(files) != 1 or len(message.attachments) != 1:
+        return await reply("Attach exactly one Auctionator.lua file.")
     attachment = files[0]
-    if attachment.size <= 0 or attachment.size > LIMIT:
-        await message.reply(
-            f"Invalid file size. Maximum accepted size is {LIMIT // (1024 * 1024)} MiB.",
-            mention_author=False,
-        )
-        return True
+    if not 0 < attachment.size <= UPLOAD_LIMIT:
+        return await reply("Invalid attachment size. Maximum is 8 MiB.")
+    now = time.monotonic()
+    for uid, timestamp in list(ah_upload_last_user.items()):
+        if now - timestamp >= 300:
+            del ah_upload_last_user[uid]
+    if message.author.id in ah_upload_last_user:
+        return await reply("Please wait five minutes between uploads.")
+    if ah_upload_last_global is not None and now - ah_upload_last_global < 30:
+        return await reply("Another upload was recently accepted. Try again in 30 seconds.")
+    if ah_upload_pending >= 3:
+        return await reply("Auctionator upload queue is full.")
+    ah_upload_pending += 1
+    ah_upload_last_global = now
+    ah_upload_last_user[message.author.id] = now
     try:
         async with auction_house_lock:
             data = await asyncio.wait_for(attachment.read(), timeout=60)
-            if len(data) != attachment.size or len(data) > LIMIT:
+            if len(data) != attachment.size or len(data) > UPLOAD_LIMIT:
                 raise ValueError("Incomplete or oversized attachment")
-            def import_upload():
-                return AuctionHouse().import_bytes(data)
-            result = await asyncio.to_thread(import_upload)
+            result = await asyncio.to_thread(run_auction_upload_worker, data, message.author.id)
         if result["status"] == "unchanged":
             answer = "That Auctionator file has already been imported. No changes needed."
         else:
             answer = (
                 "**Auction House database updated!**\n"
-                f"Daily price observations processed: {result['observations']:,}\n"
-                "Existing history has been preserved. Thanks for contributing!"
+                f"Daily observations processed: {result['observations']:,}\n"
+                f"Observations outside catalog/realm/date policy skipped: {result.get('skipped',0):,}\n"
+                "Thanks for contributing!"
             )
-        console_log(
-            f"AH IMPORT: contributor={message.author.id} "
-            f"status={result['status']} sha256={result['sha256']}"
-        )
-    except (ValueError, UnicodeError, TypeError, OverflowError, RecursionError) as exc:
-        console_log(f"AH IMPORT REJECTED: contributor={message.author.id} error={exc!r}")
-        answer = "Invalid or unsupported Auctionator.lua. No price changes were committed."
+        console_log(f"AH IMPORT: contributor={message.author.id} status={result['status']} sha256={result['sha256']}")
+    except (TimeoutError, subprocess.TimeoutExpired):
+        console_log(f"AH IMPORT TIMEOUT: contributor={message.author.id}")
+        answer = "Auction House import timed out. Ask an administrator to verify import status before retrying."
     except Exception as exc:
-        console_log(f"AH IMPORT ERROR: contributor={message.author.id} error={exc!r}")
-        answer = "Auction House import failed. Please try again later."
-    await message.reply(answer, mention_author=False)
-    return True
+        console_log(f"AH IMPORT ERROR: contributor={message.author.id} type={type(exc).__name__}")
+        answer = "Auction House import rejected or failed. Check the file or contact an administrator."
+    finally:
+        ah_upload_pending -= 1
+    return await reply(answer)
 
 
 async def handle_price_check(message, command_text):
