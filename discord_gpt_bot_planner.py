@@ -112,6 +112,8 @@ TROLL_TARGET_NAME = None
 TROLL_TARGET_CHANGE_COOLDOWN_SECONDS = 10 * 60
 TROLL_LOCKED_TARGET_USER_ID = None
 TROLL_TARGET_SET_AT = None
+TROLL_SESSION_GENERATION = 0
+TROLL_AUTO_OFF_TASK = None
 
 
 def is_mode_admin(message) -> bool:
@@ -179,6 +181,15 @@ def lock_troll_target(target_user_id: int, now=None) -> float:
         TROLL_TARGET_SET_AT = current_time
 
     return 0
+
+
+def cancel_troll_auto_off():
+    global TROLL_AUTO_OFF_TASK, TROLL_SESSION_GENERATION
+
+    TROLL_SESSION_GENERATION += 1
+    if TROLL_AUTO_OFF_TASK and not TROLL_AUTO_OFF_TASK.done():
+        TROLL_AUTO_OFF_TASK.cancel()
+    TROLL_AUTO_OFF_TASK = None
 
 # Safety bounds. The planner can ask for less, but never more.
 MAX_HISTORY_PER_CHANNEL = int(
@@ -707,7 +718,7 @@ def strip_json_fences(text: str) -> str:
 QUESTION_PREFIX_PATTERN = re.compile(
     r"^(?:how|what|why|when|where|who|whom|whose|which|"
     r"can|could|did|do|does|is|are|was|were|will|would|should|"
-    r"have|has|had)\b",
+    r"have|has|had|bot)\b",
     re.IGNORECASE,
 )
 
@@ -1084,6 +1095,95 @@ Recent channel context:
     return response.output_text
 
 
+def generate_troll_timeout_message_sync(target_name: str) -> str:
+    response = client_ai.responses.create(
+        model=OPENAI_MODEL,
+        instructions=load_answer_instructions(),
+        input=[{
+            "role": "user",
+            "content": (
+                "Write one short, funny Discord announcement that the "
+                f"10-minute troll mode targeting {target_name} has ended. "
+                "Keep it playful and non-hostile. Return only the message."
+            ),
+        }],
+    )
+    return response.output_text.strip()
+
+
+async def auto_disable_troll_mode(
+    target_user_id: int,
+    target_guild_id: int,
+    channel_id: int,
+    target_name: str,
+    session_generation: int,
+):
+    global BOT_MODES, BOT_MODE
+    global TROLL_TARGET_USER_ID, TROLL_TARGET_GUILD_ID, TROLL_TARGET_NAME
+    global TROLL_AUTO_OFF_TASK, TROLL_SESSION_GENERATION
+
+    try:
+        await asyncio.sleep(TROLL_TARGET_CHANGE_COOLDOWN_SECONDS)
+    except asyncio.CancelledError:
+        return
+
+    if (
+        session_generation != TROLL_SESSION_GENERATION
+        or "troll" not in BOT_MODES
+        or TROLL_TARGET_USER_ID != target_user_id
+        or TROLL_TARGET_GUILD_ID != target_guild_id
+    ):
+        return
+
+    BOT_MODES.discard("troll")
+    BOT_MODE = (
+        "all"
+        if BOT_MODES == {"mentioned", "qa", "troll"}
+        else "both"
+        if BOT_MODES == {"mentioned", "qa"}
+        else ",".join(sorted(BOT_MODES)) or "none"
+    )
+    TROLL_TARGET_USER_ID = None
+    TROLL_TARGET_GUILD_ID = None
+    TROLL_TARGET_NAME = None
+    TROLL_SESSION_GENERATION += 1
+    TROLL_AUTO_OFF_TASK = None
+
+    console_log(
+        f"TROLL MODE AUTO-DISABLED after 10 minutes; previous target={target_name}"
+    )
+
+    try:
+        announcement = await asyncio.to_thread(
+            generate_troll_timeout_message_sync,
+            target_name,
+        )
+        if not announcement:
+            raise ValueError("OpenAI returned an empty troll timeout announcement")
+    except Exception as error:
+        console_log(
+            f"Could not generate troll timeout announcement: {repr(error)}"
+        )
+        announcement = (
+            f"Troll mode for {target_name} has expired. The cooldown boss wins this round."
+        )
+
+    channel = discord_client.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await discord_client.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as error:
+            console_log(
+                f"Could not find troll timeout announcement channel: {error}"
+            )
+            return
+
+    try:
+        await channel.send(announcement)
+    except (discord.Forbidden, discord.HTTPException) as error:
+        console_log(f"Could not send troll timeout announcement: {error}")
+
+
 def answer_indirect_question_sync(
     question: str,
     current_channel: str,
@@ -1421,6 +1521,7 @@ async def on_ready():
 async def on_message(message):
     global BOT_MODES, BOT_MODE
     global TROLL_TARGET_USER_ID, TROLL_TARGET_GUILD_ID, TROLL_TARGET_NAME
+    global TROLL_AUTO_OFF_TASK
 
     if message.author.bot:
         return
@@ -1465,6 +1566,8 @@ async def on_message(message):
             return
 
         target_name = (mode_command.group(2) or "").strip().rstrip(".! ")
+        start_troll_timer = False
+        troll_target = None
         if "troll" in requested_modes and target_name:
             if message.guild is None:
                 await message.reply(
@@ -1494,6 +1597,16 @@ async def on_message(message):
                 )
                 return
 
+            troll_target = target
+            same_active_target = (
+                "troll" in BOT_MODES
+                and TROLL_TARGET_USER_ID == target.id
+                and TROLL_TARGET_GUILD_ID == message.guild.id
+            )
+            if not same_active_target:
+                cancel_troll_auto_off()
+                start_troll_timer = True
+
             TROLL_TARGET_USER_ID = target.id
             TROLL_TARGET_GUILD_ID = message.guild.id
             TROLL_TARGET_NAME = target.display_name
@@ -1502,6 +1615,7 @@ async def on_message(message):
                 f"troll target is {target.display_name}."
             )
         elif "troll" in requested_modes:
+            cancel_troll_auto_off()
             requested_modes = {"qa", "mentioned"}
             TROLL_TARGET_USER_ID = None
             TROLL_TARGET_GUILD_ID = None
@@ -1518,6 +1632,7 @@ async def on_message(message):
                     mention_author=False,
                 )
                 return
+            cancel_troll_auto_off()
             TROLL_TARGET_USER_ID = None
             TROLL_TARGET_GUILD_ID = None
             TROLL_TARGET_NAME = None
@@ -1533,6 +1648,16 @@ async def on_message(message):
             if BOT_MODES == {"mentioned", "qa"}
             else next(iter(BOT_MODES))
         )
+        if start_troll_timer and troll_target is not None:
+            TROLL_AUTO_OFF_TASK = asyncio.create_task(
+                auto_disable_troll_mode(
+                    troll_target.id,
+                    message.guild.id,
+                    message.channel.id,
+                    troll_target.display_name,
+                    TROLL_SESSION_GENERATION,
+                )
+            )
         enabled_modes = ", ".join(sorted(BOT_MODES))
         console_log(
             f"RUNTIME MODE UPDATED by {message.author.id}: {enabled_modes}; "

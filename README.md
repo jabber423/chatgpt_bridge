@@ -74,7 +74,7 @@ enable qa,mentioned,troll mode muskazze
 
 When `troll` is included with a target, the bot must find one unique member by exact case-insensitive display name, username, or global name. A Discord user mention can be used as an unambiguous target. The bot replies to that member's own messages, not every message that mentions their name.
 
-After a target is selected, changing to a different target is blocked for 10 minutes. Repeating the same target is allowed while troll mode remains active, but disabling troll mode and re-enabling it during the cooldown is blocked, even for that same target. Changing other modes does not bypass the target lock. The lock is held in memory and resets when the bot restarts.
+After a target is selected, troll mode automatically turns off after 10 minutes and posts a short OpenAI-generated joke in the channel where it was enabled. Changing to a different target is blocked for 10 minutes. Repeating the same target is allowed while that troll session remains active, but disabling troll mode and re-enabling it during the cooldown is blocked, even for that same target. Changing other modes does not bypass the target lock. The timer and lock are held in memory and reset when the bot restarts.
 
 If `troll` is enabled without a target, the bot clears any previous troll target, enables `qa` and `mentioned`, and reports that no name was provided. A target name without `troll` is rejected. To disable troll mode, enable the modes you want without `troll`, for example:
 
