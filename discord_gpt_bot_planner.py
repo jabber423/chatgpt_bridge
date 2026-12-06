@@ -1547,6 +1547,67 @@ def auction_price_answer(item_name):
         lines.append(f"Showing 10 of {len(rows)} results; try a more specific name.")
     return "\n".join(lines)
 
+async def handle_auction_upload(message, command_text):
+    """Import only explicitly addressed Auctionator uploads, never execute Lua."""
+    from auction_house import AuctionHouse, LIMIT
+
+    files = [
+        attachment for attachment in message.attachments
+        if attachment.filename.casefold() == "auctionator.lua"
+    ]
+    requested = re.fullmatch(
+        r"(?:update\s*ah|ah\s*update|import\s*ah|ah\s*import)\s*:?",
+        command_text, re.IGNORECASE,
+    )
+    if not files and not requested:
+        return False
+    if not files:
+        await message.reply(
+            "Attach your account-level Auctionator.lua after an AH scan and /reload.",
+            mention_author=False,
+        )
+        return True
+    if len(files) != 1:
+        await message.reply("Please upload one Auctionator.lua at a time.", mention_author=False)
+        return True
+
+    attachment = files[0]
+    if attachment.size <= 0 or attachment.size > LIMIT:
+        await message.reply(
+            f"Invalid file size. Maximum accepted size is {LIMIT // (1024 * 1024)} MiB.",
+            mention_author=False,
+        )
+        return True
+    try:
+        async with auction_house_lock:
+            data = await asyncio.wait_for(attachment.read(), timeout=60)
+            if len(data) != attachment.size or len(data) > LIMIT:
+                raise ValueError("Incomplete or oversized attachment")
+            def import_upload():
+                return AuctionHouse().import_bytes(data)
+            result = await asyncio.to_thread(import_upload)
+        if result["status"] == "unchanged":
+            answer = "That Auctionator file has already been imported. No changes needed."
+        else:
+            answer = (
+                "**Auction House database updated!**\n"
+                f"Daily price observations processed: {result['observations']:,}\n"
+                "Existing history has been preserved. Thanks for contributing!"
+            )
+        console_log(
+            f"AH IMPORT: contributor={message.author.id} "
+            f"status={result['status']} sha256={result['sha256']}"
+        )
+    except (ValueError, UnicodeError, TypeError, OverflowError, RecursionError) as exc:
+        console_log(f"AH IMPORT REJECTED: contributor={message.author.id} error={exc!r}")
+        answer = "Invalid or unsupported Auctionator.lua. No price changes were committed."
+    except Exception as exc:
+        console_log(f"AH IMPORT ERROR: contributor={message.author.id} error={exc!r}")
+        answer = "Auction House import failed. Please try again later."
+    await message.reply(answer, mention_author=False)
+    return True
+
+
 async def handle_price_check(message, command_text):
     match = PRICE_CHECK_PATTERN.fullmatch(command_text)
     if not match:
@@ -1599,6 +1660,8 @@ async def on_message(message):
         or discord_client.user in message.mentions
         or isinstance(message.channel, discord.DMChannel)
     ):
+        if await handle_auction_upload(message, command_text):
+            return
         if await handle_price_check(message, command_text):
             return
 
