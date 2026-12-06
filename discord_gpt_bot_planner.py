@@ -1517,6 +1517,117 @@ async def on_ready():
     print("Ready.")
 
 
+
+# Auction House commands bypass the AI planner and run in a worker thread.
+auction_house_lock = asyncio.Lock()
+PRICE_CHECK_PATTERN = re.compile(
+    r"^(?:price\s*check(?:\s*:\s*|\s+)|pc\s*:\s*)(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+def auction_price_answer(item_name):
+    from auction_house import AuctionHouse, money
+    ah = AuctionHouse()
+    ah.check_local_folder()
+    rows = ah.price_check(item_name=item_name)
+    if not rows:
+        return f"No recorded Auction House prices found for {item_name!r}."
+    lines = ["**Auction House price check** — daily observations, not live quotes"]
+    for row in rows[:10]:
+        name = row["name"] or str(row["item_id"])
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(name))
+        realm = discord.utils.escape_mentions(discord.utils.escape_markdown(row["realm"]))
+        line = (
+            f"**{name}** [{row['item_key']}] — {realm}\n"
+            f"Low: {money(row['low'])} | High: {money(row['high'])} "
+            f"| Observed: {row['date']}"
+        )
+        lines.append(line)
+    if len(rows) > 10:
+        lines.append(f"Showing 10 of {len(rows)} results; try a more specific name.")
+    return "\n".join(lines)
+
+async def handle_auction_upload(message, command_text):
+    """Import only explicitly addressed Auctionator uploads, never execute Lua."""
+    from auction_house import AuctionHouse, LIMIT
+
+    files = [
+        attachment for attachment in message.attachments
+        if attachment.filename.casefold() == "auctionator.lua"
+    ]
+    requested = re.fullmatch(
+        r"(?:update\s*ah|ah\s*update|import\s*ah|ah\s*import)\s*:?",
+        command_text, re.IGNORECASE,
+    )
+    if not files and not requested:
+        return False
+    if not files:
+        await message.reply(
+            "Attach your account-level Auctionator.lua after an AH scan and /reload.",
+            mention_author=False,
+        )
+        return True
+    if len(files) != 1:
+        await message.reply("Please upload one Auctionator.lua at a time.", mention_author=False)
+        return True
+
+    attachment = files[0]
+    if attachment.size <= 0 or attachment.size > LIMIT:
+        await message.reply(
+            f"Invalid file size. Maximum accepted size is {LIMIT // (1024 * 1024)} MiB.",
+            mention_author=False,
+        )
+        return True
+    try:
+        async with auction_house_lock:
+            data = await asyncio.wait_for(attachment.read(), timeout=60)
+            if len(data) != attachment.size or len(data) > LIMIT:
+                raise ValueError("Incomplete or oversized attachment")
+            def import_upload():
+                return AuctionHouse().import_bytes(data)
+            result = await asyncio.to_thread(import_upload)
+        if result["status"] == "unchanged":
+            answer = "That Auctionator file has already been imported. No changes needed."
+        else:
+            answer = (
+                "**Auction House database updated!**\n"
+                f"Daily price observations processed: {result['observations']:,}\n"
+                "Existing history has been preserved. Thanks for contributing!"
+            )
+        console_log(
+            f"AH IMPORT: contributor={message.author.id} "
+            f"status={result['status']} sha256={result['sha256']}"
+        )
+    except (ValueError, UnicodeError, TypeError, OverflowError, RecursionError) as exc:
+        console_log(f"AH IMPORT REJECTED: contributor={message.author.id} error={exc!r}")
+        answer = "Invalid or unsupported Auctionator.lua. No price changes were committed."
+    except Exception as exc:
+        console_log(f"AH IMPORT ERROR: contributor={message.author.id} error={exc!r}")
+        answer = "Auction House import failed. Please try again later."
+    await message.reply(answer, mention_author=False)
+    return True
+
+
+async def handle_price_check(message, command_text):
+    match = PRICE_CHECK_PATTERN.fullmatch(command_text)
+    if not match:
+        return False
+    item_name = " ".join(match.group(1).strip().split())
+    if len(item_name) >= 2 and item_name[0] == item_name[-1] and item_name[0] in "\"'":
+        item_name = item_name[1:-1].strip()
+    if not item_name or len(item_name) > 200:
+        answer = "Usage: @MuskazzeGPT Price Check: Bat Wing"
+    else:
+        try:
+            async with auction_house_lock:
+                answer = await asyncio.to_thread(auction_price_answer, item_name)
+        except Exception as exc:
+            console_log(f"AUCTION HOUSE ERROR: {exc!r}")
+            answer = "Auction House price lookup failed. Please try again later."
+    await send_long_message(message, discord.utils.escape_mentions(answer))
+    return True
+
+
 @discord_client.event
 async def on_message(message):
     global BOT_MODES, BOT_MODE
@@ -1541,6 +1652,18 @@ async def on_message(message):
             command_text,
         ).strip()
     command_text = re.sub(r"<@&\d+>", "", command_text).strip()
+
+    # Require a real bot mention, or an explicit DM, for price commands.
+    # Run before keyword, troll, QA, and planner routing.
+    if discord_client.user and (
+        discord_client.user.id in message.raw_mentions
+        or discord_client.user in message.mentions
+        or isinstance(message.channel, discord.DMChannel)
+    ):
+        if await handle_auction_upload(message, command_text):
+            return
+        if await handle_price_check(message, command_text):
+            return
 
     mode_command = re.fullmatch(
         r"enable\s+(.+?)\s+mode(?:\s+(.+))?",
