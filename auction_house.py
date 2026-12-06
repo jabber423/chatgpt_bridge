@@ -8,19 +8,13 @@ from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 
-DEFAULT_ROOT = Path(r'C:\Program Files (x86)\World of Warcraft\_forever_\WTF\Account')
+DEFAULT_SOURCE = Path(r'C:\Program Files (x86)\World of Warcraft\_forever_\WTF\Account\JABBER8809\SavedVariables\Auctionator.lua')
 EPOCH = date(2020, 1, 1)
 LIMIT = 32 * 1024 * 1024
 
 
 def default_source():
-    override = os.environ.get('AUCTIONATOR_FILE')
-    if override:
-        return Path(override)
-    candidates = sorted(DEFAULT_ROOT.glob('*/SavedVariables/Auctionator.lua'))
-    if len(candidates) > 1:
-        raise ValueError('Multiple Auctionator files found; specify --source or AUCTIONATOR_FILE')
-    return candidates[0] if candidates else None
+    return Path(os.environ.get('AUCTIONATOR_FILE') or DEFAULT_SOURCE)
 
 
 def unescape(raw):
@@ -124,7 +118,7 @@ class AuctionHouse:
 
     def check_local_folder(self):
         source = self.source or default_source()
-        if source is None or not source.exists(): return {'status':'missing', 'path':str(source or DEFAULT_ROOT)}
+        if source is None or not source.exists(): return {'status':'missing', 'path':str(source or DEFAULT_SOURCE)}
         return self.import_file(source)
 
     def import_file(self, path):
