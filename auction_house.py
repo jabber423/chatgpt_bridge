@@ -1,6 +1,8 @@
 """Standalone Auctionator v8 importer and price lookup (Python 3.9+)."""
 import argparse
 import hashlib
+import json
+import urllib.request
 import os
 import re
 import sqlite3
@@ -11,6 +13,8 @@ from pathlib import Path
 DEFAULT_SOURCE = Path(r'C:\Program Files (x86)\World of Warcraft\_forever_\WTF\Account\JABBER8809\SavedVariables\Auctionator.lua')
 EPOCH = date(2020, 1, 1)
 LIMIT = 32 * 1024 * 1024
+CATALOG_URL = 'https://gblaku.github.io/wow-forever-kb/api/items.json'
+CATALOG_LIMIT = 128 * 1024 * 1024
 
 
 def default_source():
@@ -103,13 +107,16 @@ def money(copper):
 
 
 class AuctionHouse:
-    def __init__(self, db_path='auction_house.db', item_db='wow_forever.db', source=None):
-        self.db_path, self.item_db = Path(db_path), Path(item_db)
+    def __init__(self, db_path='auction_house.db', source=None):
+        self.db_path = Path(db_path)
         self.source = Path(source) if source is not None else None
         with closing(self.connect()) as db, db:
             db.executescript('''CREATE TABLE IF NOT EXISTS imports (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, imported_at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS prices (realm TEXT NOT NULL, item_key TEXT NOT NULL, item_id INTEGER NOT NULL, day INTEGER NOT NULL, low INTEGER NOT NULL, high INTEGER NOT NULL, quantity INTEGER, PRIMARY KEY(realm,item_key,day));
-            CREATE INDEX IF NOT EXISTS prices_item ON prices(item_id,day);''')
+            CREATE INDEX IF NOT EXISTS prices_item ON prices(item_id,day);
+            CREATE TABLE IF NOT EXISTS items (item_id INTEGER PRIMARY KEY, name TEXT NOT NULL, normalized TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS items_normalized ON items(normalized);
+            CREATE TABLE IF NOT EXISTS catalog_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);''')
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)
@@ -144,35 +151,65 @@ class AuctionHouse:
             db.execute('INSERT INTO imports(hash,size) VALUES (?,?)',(digest,len(data)))
             return {'status':'imported','sha256':digest,'observations':count}
 
+    def import_catalog(self, records, source='local'):
+        if not isinstance(records, list):
+            raise ValueError('Expected a JSON array of item records')
+        rows = {}
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError('Invalid catalog record')
+            iid, name = record.get('id'), record.get('name')
+            if type(iid) is not int or iid <= 0 or not isinstance(name, str) or not normalize(name):
+                continue
+            rows[iid] = (iid, name, normalize(name))
+        if not rows:
+            raise ValueError('No valid item names in catalog')
+        with closing(self.connect()) as db, db:
+            db.executemany('INSERT INTO items VALUES (?,?,?) ON CONFLICT(item_id) DO UPDATE SET name=excluded.name, normalized=excluded.normalized', rows.values())
+            db.execute("INSERT OR REPLACE INTO catalog_metadata VALUES ('source',?)", (source,))
+            db.execute("INSERT OR REPLACE INTO catalog_metadata VALUES ('updated_at',CURRENT_TIMESTAMP)")
+        return {'status':'catalog_imported','items':len(rows),'source':source}
+
+    def refresh_catalog(self, path=None):
+        if path is None:
+            req = urllib.request.Request(CATALOG_URL, headers={'User-Agent':'MuskGPT-AuctionHouse/1.0'})
+            with urllib.request.urlopen(req, timeout=60) as response:
+                data = response.read(CATALOG_LIMIT+1)
+            source = CATALOG_URL
+        else:
+            with Path(path).open('rb') as f:
+                data = f.read(CATALOG_LIMIT+1)
+            source = str(path)
+        if len(data) > CATALOG_LIMIT:
+            raise ValueError('Catalog exceeds size limit')
+        return self.import_catalog(json.loads(data), source)
+
+    def ensure_catalog(self):
+        with closing(self.connect()) as db:
+            populated = db.execute('SELECT 1 FROM items LIMIT 1').fetchone()
+        if not populated:
+            return self.refresh_catalog()
+        return {'status':'catalog_cached'}
+
     def find_items(self, name):
-        if not self.item_db.is_file(): raise FileNotFoundError(f'Item catalog missing: {self.item_db}; use --item-id instead')
-        with closing(sqlite3.connect(self.item_db.resolve().as_uri()+'?mode=ro',uri=True)) as db:
-            db.create_function('norm',1,lambda x:normalize(str(x)))
-            quote=lambda s:'"'+s.replace('"','""')+'"'
-            tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-            tables.sort(key=lambda t:(t.casefold() not in ('items','item','item_template'),t))
-            supported = False
-            for table in tables:
-                cols={c[1].casefold():c[1] for c in db.execute('PRAGMA table_info('+quote(table)+')')}
-                idcol=next((cols[k] for k in ('item_id','itemid','id','entry') if k in cols),None)
-                namecol=next((cols[k] for k in ('name','item_name','itemname','name_enus') if k in cols),None)
-                if not idcol or not namecol or 'item' not in table.casefold(): continue
-                supported = True
-                sql=f'SELECT {quote(idcol)}, {quote(namecol)} FROM {quote(table)} WHERE norm({quote(namecol)}) LIKE ? ORDER BY CASE WHEN norm({quote(namecol)})=? THEN 0 ELSE 1 END LIMIT 30'
-                needle=normalize(name)
-                if not needle: raise ValueError('Empty item name')
-                rows=db.execute(sql,('%'+needle+'%',needle)).fetchall()
-                if rows:
-                    exact=[r for r in rows if normalize(str(r[1]))==needle]
-                    return exact or rows
-            if not supported: raise ValueError('No supported item catalog table found; use --item-id')
-            return []
+        needle = normalize(name)
+        if not needle:
+            raise ValueError('Empty item name')
+        self.ensure_catalog()
+        with closing(self.connect()) as db:
+            rows = db.execute('SELECT item_id,name FROM items WHERE normalized=? ORDER BY item_id', (needle,)).fetchall()
+            if not rows:
+                rows = db.execute('SELECT item_id,name FROM items WHERE normalized LIKE ? ORDER BY name,item_id LIMIT 30', ('%'+needle+'%',)).fetchall()
+            return [(r[0],r[1]) for r in rows]
 
     def price_check(self, item_name=None, item_id=None, realm=None):
         items=[(item_id,None)] if item_id is not None else self.find_items(item_name)
         out=[]
         with closing(self.connect()) as db:
             for iid,name in items:
+                if name is None:
+                    known = db.execute('SELECT name FROM items WHERE item_id=?',(iid,)).fetchone()
+                    name = known[0] if known else None
                 rows=db.execute('''SELECT p.* FROM prices p WHERE item_id=? AND (? IS NULL OR realm=?) AND day=(SELECT max(day) FROM prices WHERE realm=p.realm AND item_key=p.item_key) ORDER BY day DESC,low''',(iid,realm,realm))
                 for row in rows:
                     r=dict(row); r['name']=name; r['date']=(EPOCH+timedelta(days=r['day'])).isoformat(); out.append(r)
@@ -182,12 +219,16 @@ class AuctionHouse:
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source',type=Path)
-    p.add_argument('--db',default='auction_house.db'); p.add_argument('--item-db',default='wow_forever.db')
+    p.add_argument('--db',default='auction_house.db')
+    p.add_argument('--refresh-catalog',action='store_true')
+    p.add_argument('--catalog-file',type=Path,help='Import a local items.json instead of downloading')
     g=p.add_mutually_exclusive_group(); g.add_argument('--item-name'); g.add_argument('--item-id',type=int)
     p.add_argument('--realm'); p.add_argument('--no-refresh',action='store_true')
     args=p.parse_args()
     try:
-        ah=AuctionHouse(args.db,args.item_db,args.source)
+        ah=AuctionHouse(args.db,args.source)
+        if args.refresh_catalog or args.catalog_file:
+            print(ah.refresh_catalog(args.catalog_file))
         if not args.no_refresh: print(ah.check_local_folder())
         if args.item_name or args.item_id is not None:
             rows=ah.price_check(args.item_name,args.item_id,args.realm)
