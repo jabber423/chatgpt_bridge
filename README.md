@@ -138,3 +138,9 @@ This preserves other tracked uploads and local observations, and prevents
 re-import of the rolled-back hash. Pre-upgrade imported aggregates cannot
 be attributed or reversed individually. Database backups remain essential.
 No database or raw uploaded file is committed to Git.
+
+## Writ and crate checks
+
+Mention the bot with `writ check` (top 20) or `crate check` (top 10). Commands are case-insensitive and bypass OpenAI. Costs include the writ/crate plus the required quantity of the purchased item. Each crate bundle is a separate option. Default realm is PvE Horde; override with `MUSK_GPT_AH_SCAN_REALM`. Prices are latest daily lows within three days, not live executable quotes. Missing prices, insufficient known daily quantity and faction-ineligible writs are excluded. Unknown turn-in locations are explicitly labeled. Data snapshot: [WoW Forever Market Tools](https://github.com/aidvir/wow-forever-favor), client build 1.60.1.71139; Journeyman Textiles uses 40 Wool Cloth per the source's spell-data check.
+
+Local CLI: `python auction_scanners.py writ` or `python auction_scanners.py crate`. Run tests with `python -m unittest test_auction_scanners`. No additional dependencies or database schema changes.
