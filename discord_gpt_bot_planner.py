@@ -1639,6 +1639,28 @@ async def handle_auction_upload(message, command_text):
     return await reply(answer)
 
 
+def auction_scanner_answer(kind):
+    from auction_house import AuctionHouse
+    from auction_scanners import scan, report
+    ah = AuctionHouse()
+    ah.check_local_folder()
+    return report(scan(ah, kind, os.getenv("MUSK_GPT_AH_SCAN_REALM", "PvE Horde")))
+
+
+async def handle_auction_scanner(message, command_text):
+    match = re.fullmatch(r"(writ|crate)\s*check\s*:?", command_text, re.IGNORECASE)
+    if not match:
+        return False
+    try:
+        async with auction_house_lock:
+            answer = await asyncio.to_thread(auction_scanner_answer, match.group(1).lower())
+    except Exception as exc:
+        console_log(f"AH SCANNER ERROR: {type(exc).__name__}: {exc}")
+        answer = "Auction House scanner failed. Please try again or contact an administrator."
+    await send_long_message(message, discord.utils.escape_mentions(answer))
+    return True
+
+
 async def handle_price_check(message, command_text):
     match = PRICE_CHECK_PATTERN.fullmatch(command_text)
     if not match:
@@ -1692,6 +1714,8 @@ async def on_message(message):
         or isinstance(message.channel, discord.DMChannel)
     ):
         if await handle_auction_upload(message, command_text):
+            return
+        if await handle_auction_scanner(message, command_text):
             return
         if await handle_price_check(message, command_text):
             return
